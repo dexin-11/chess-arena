@@ -335,6 +335,7 @@ export class Room {
    * 支持的消息类型：
    * - ping/pong：心跳保活
    * - latency：延迟上报
+   * - requestSync：客户端请求权威全量同步
    * - move：走子（按棋种分发）
    * - rematchRequest/rematchAccept/rematchDecline：复盘投票
    * - waitNotice/waitAck：等待通知
@@ -366,6 +367,11 @@ export class Room {
       case 'latency':
         conn.latency = msg.latency;
         this.broadcastStatus();
+        break;
+
+      // 客户端请求权威全量同步：用于乐观走子超时未确认时校准本地状态
+      case 'requestSync':
+        this.broadcastSync();
         break;
 
       // 走子：根据当前棋种路由到对应的走子处理函数

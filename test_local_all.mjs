@@ -5,10 +5,10 @@
 
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { URLSearchParams } from 'node:url';
+import { URLSearchParams, fileURLToPath } from 'node:url';
 import * as Ultimate from './src/ultimate.js';
 
-const SRC_PATH = new URL('./src/index.js', import.meta.url).pathname;
+const SRC_PATH = fileURLToPath(new URL('./src/index.js', import.meta.url));
 
 function extractClientScript(src) {
   const ghStart = src.indexOf('const GAME_HTML = `');

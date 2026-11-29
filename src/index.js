@@ -1510,6 +1510,12 @@ let chatUnread = 0;
 let chatFocused = true;
 // 是否允许断线重连（roomFull 等场景需禁用，避免无限重连循环）
 let shouldReconnect = true;
+// 在线模式乐观走子状态：点击后先在本地显示走子，再等待服务端 moveUpdate 确认。
+// 结构：{ gameType, color, key, timer, syncRequested }；无待确认走子时为 null。
+let pendingOnlineMove = null;
+// 乐观走子超过该时长仍未收到服务端确认时，请求一次全量同步做权威校准。
+// 不立即回滚，避免高延迟网络下棋子“闪现后消失”。
+const OPTIMISTIC_SYNC_TIMEOUT = 4000;
 // localStorage 键名：按房间号隔离聊天记录
 const CHAT_STORAGE_KEY = 'chatHistory_' + (new URLSearchParams(location.search).get('room') || '');
 
@@ -1846,6 +1852,70 @@ function applyLocalUltimateMove(move) {
 }
 
 /**
+ * 生成走法的唯一键，用于把服务端 moveUpdate 与本地乐观走子对应起来。
+ * @param {string} gt - 棋种
+ * @param {Object} move - 走法（五子棋 {row,col}；象棋 {from,to,special?}；终极井字棋 {b,r,c}）
+ * @returns {string} 走法键
+ */
+function onlineMoveKey(gt, move) {
+  if (!move) return '';
+  if (gt === 'gomoku') return 'gomoku:' + move.row + ',' + move.col;
+  if (gt === 'ultimate') return 'ultimate:' + move.b + ',' + move.r + ',' + move.c;
+  let key = 'move:' + move.from.r + ',' + move.from.c + '>' + move.to.r + ',' + move.to.c;
+  if (move.special) key += '|' + move.special;
+  if (move.promotionPiece) key += '|' + move.promotionPiece;
+  return key;
+}
+
+/**
+ * 清除待确认的乐观走子及其超时定时器。
+ */
+function clearPendingOnlineMove() {
+  if (pendingOnlineMove && pendingOnlineMove.timer) {
+    clearTimeout(pendingOnlineMove.timer);
+  }
+  pendingOnlineMove = null;
+}
+
+/**
+ * 记录一次已本地显示、等待服务端确认的走子。
+ * 超过 OPTIMISTIC_SYNC_TIMEOUT 仍未确认时请求全量同步，由服务端状态权威校准。
+ * @param {string} gt - 棋种
+ * @param {string} color - 走子方颜色
+ * @param {Object} move - 走法
+ */
+function markPendingOnlineMove(gt, color, move) {
+  clearPendingOnlineMove();
+  pendingOnlineMove = {
+    gameType: gt,
+    color: color,
+    key: onlineMoveKey(gt, move),
+    timer: null,
+    syncRequested: false,
+  };
+  pendingOnlineMove.timer = setTimeout(function() {
+    if (!pendingOnlineMove || pendingOnlineMove.syncRequested) return;
+    pendingOnlineMove.syncRequested = true;
+    // 保留本地乐观显示，只请求权威状态；若服务端拒绝该走子，sync 会自然回滚
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'requestSync' }));
+    }
+  }, OPTIMISTIC_SYNC_TIMEOUT);
+}
+
+/**
+ * 判断服务端 moveUpdate 是否是对本地乐观走子的确认。
+ * @param {Object} msg - moveUpdate 消息
+ * @returns {boolean} 是否匹配待确认走子
+ */
+function isPendingOnlineMoveAck(msg) {
+  if (!pendingOnlineMove || !msg || !msg.move) return false;
+  if (msg.color !== myColor) return false;
+  if (msg.gameType && msg.gameType !== pendingOnlineMove.gameType) return false;
+  return onlineMoveKey(pendingOnlineMove.gameType, msg.move) === pendingOnlineMove.key;
+}
+
+/**
  * 显示本地模式游戏结束弹窗
  * @param {string|null} winner - 赢家颜色（null 表示和棋）
  * @param {boolean} isDraw - 是否和棋
@@ -2049,7 +2119,26 @@ function onUltimateCellClick(b, r, c) {
   if (!ws || ws.readyState !== 1) return;
   const legalMoves = Ultimate.getLegalMoves(ultimateBoardData, ultimateWinners, ultimateForcedBoard);
   if (!legalMoves.some(function(m) { return m.b === b && m.r === r && m.c === c; })) return;
+  const mover = myColor;
   ws.send(JSON.stringify({ type: 'move', b: b, r: r, c: c }));
+  // 乐观落子：本地立即结算并重绘，moveUpdate 到达后只做确认与状态校准
+  if (ultimateBoardData && ultimateWinners) {
+    try {
+      const result = Ultimate.applyMove(ultimateBoardData, ultimateWinners, move, mover);
+      ultimateBoardData = result.board;
+      ultimateWinners = result.winners;
+      ultimateForcedBoard = result.forcedBoard;
+      lastMove = { board: b, to: { r: r, c: c } };
+      currentTurn = Ultimate.opposite(mover);
+      renderUltimate();
+      updateHeader();
+      setStatus(onlineTurnStatus());
+      if (!replaying) moveHistory.push(snapshotState());
+      markPendingOnlineMove('ultimate', mover, move);
+    } catch (e) {
+      // 本地结算失败（理论上不会发生）：退回等待服务端 moveUpdate 渲染
+    }
+  }
 }
 
 /**
@@ -2127,7 +2216,18 @@ function onGomokuCellClick(r, c) {
   if (gameOver || !myColor || myColor !== currentTurn) return;
   if (boardData[r][c]) return;
   if (localMode) { applyLocalGomokuMove(r, c); return; }
+  if (!ws || ws.readyState !== 1) return;
+  const mover = myColor;
   ws.send(JSON.stringify({ type: 'move', row: r, col: c }));
+  // 乐观落子：先在本地显示，不必等服务端广播回来；moveUpdate 到达后只做确认与状态校准
+  boardData[r][c] = mover;
+  lastMove = { to: { r: r, c: c } };
+  currentTurn = mover === 'black' ? 'white' : 'black';
+  renderGomoku();
+  updateHeader();
+  setStatus(onlineTurnStatus());
+  if (!replaying) moveHistory.push(snapshotState());
+  markPendingOnlineMove('gomoku', mover, { row: r, col: c });
 }
 
 /**
@@ -2330,6 +2430,27 @@ function sendChessMove(move, promotionPiece) {
   ws.send(JSON.stringify(payload));
   chessSelected = null;
   chessLegalMoves = [];
+  // 乐观走子：本地立即应用同一套规则并重绘，moveUpdate 到达后只做确认与状态校准
+  if (chessBoardData && chessState) {
+    try {
+      const result = Chess.applyMove(chessBoardData, move, chessState, promotionPiece);
+      chessBoardData = result.board;
+      chessState = result.newState;
+      lastMove = { from: { r: move.from.r, c: move.from.c }, to: { r: move.to.r, c: move.to.c } };
+      const mover = myColor;
+      const opponent = mover === 'white' ? 'black' : 'white';
+      currentTurn = opponent;
+      checkColor = Chess.isInCheck(chessBoardData, opponent) ? opponent : null;
+      renderChess();
+      updateHeader();
+      setStatus(onlineTurnStatus());
+      if (!replaying) moveHistory.push(snapshotState());
+      markPendingOnlineMove('chess', mover, payload);
+      return;
+    } catch (e) {
+      // 本地应用失败（理论上不会发生）：退回等待服务端 moveUpdate 渲染
+    }
+  }
   renderChess();
 }
 
@@ -2610,6 +2731,27 @@ function sendXiangqiMove(move) {
   ws.send(JSON.stringify(payload));
   xiangqiSelected = null;
   xiangqiLegalMoves = [];
+  // 乐观走子：本地立即应用并重绘，moveUpdate 到达后只做确认与状态校准
+  if (xiangqiBoardData) {
+    try {
+      const result = Xiangqi.applyMove(xiangqiBoardData, move, xiangqiState);
+      xiangqiBoardData = result.board;
+      xiangqiState = result.newState;
+      lastMove = { from: { r: move.from.r, c: move.from.c }, to: { r: move.to.r, c: move.to.c } };
+      const mover = myColor;
+      const opponent = mover === 'red' ? 'black' : 'red';
+      currentTurn = opponent;
+      checkColor = Xiangqi.isInCheck(xiangqiBoardData, opponent) ? opponent : null;
+      renderXiangqi();
+      updateHeader();
+      setStatus(onlineTurnStatus());
+      if (!replaying) moveHistory.push(snapshotState());
+      markPendingOnlineMove('xiangqi', mover, payload);
+      return;
+    } catch (e) {
+      // 本地应用失败（理论上不会发生）：退回等待服务端 moveUpdate 渲染
+    }
+  }
   renderXiangqi();
 }
 
@@ -3492,6 +3634,7 @@ function connect() {
         break;
 
       case 'colorAssign': {
+        clearPendingOnlineMove();
         myColor = msg.you;
         const prevXiangqiFlipped = xiangqiFlipped;
         if (msg.gameType && msg.gameType !== gameType) {
@@ -3537,6 +3680,9 @@ function connect() {
       }
 
       case 'sync':
+        // 全量同步是权威状态：放弃本地待确认的乐观走子
+        var hadPendingOnlineMove = pendingOnlineMove !== null;
+        clearPendingOnlineMove();
         if (msg.gameType && msg.gameType !== gameType) {
           gameType = msg.gameType;
           buildBoard();
@@ -3566,6 +3712,11 @@ function connect() {
         gameOver = msg.gameOver;
         draw = !!msg.draw;
         checkColor = null;
+        // 若本次 sync 是对未确认乐观走子的权威校准，用服务端状态替换最后一条乐观快照，
+        // 避免被拒绝的走法残留在复盘记录中
+        if (hadPendingOnlineMove && !replaying && moveHistory.length > 0) {
+          moveHistory[moveHistory.length - 1] = snapshotState();
+        }
         // 记录快照：开局（moveHistory 为空时）或终局（gameOver 且与上一步不同）
         if (!replaying) {
           if (moveHistory.length === 0) {
@@ -3592,6 +3743,17 @@ function connect() {
           gameType = msg.gameType;
           buildBoard();
         }
+        // 自己的乐观走子已被服务端确认：跳过重复应用，只做权威状态校准
+        const ownMoveAck = isPendingOnlineMoveAck(msg);
+        if (pendingOnlineMove && !ownMoveAck) {
+          // 乐观走子未确认时收到其他走子消息（如对方先到），请求全量同步，
+          // 避免在乐观盘面上叠加造成重复落子或状态错乱
+          if (ws && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'requestSync' }));
+          }
+          break;
+        }
+        if (!ownMoveAck) {
         if (gameType === 'gomoku') {
           if (msg.move) boardData[msg.move.row][msg.move.col] = msg.color;
         } else if (gameType === 'chess') {
@@ -3626,6 +3788,7 @@ function connect() {
           if (Array.isArray(msg.winners)) ultimateWinners = msg.winners;
           if (msg.forcedBoard !== undefined) ultimateForcedBoard = msg.forcedBoard;
         }
+        }
         lastMove = msg.lastMove || null;
         currentTurn = msg.currentTurn;
         gameOver = msg.gameOver;
@@ -3636,7 +3799,9 @@ function connect() {
         xiangqiSelected = null;
         xiangqiLegalMoves = [];
         // 记录本步走完后的棋盘快照（开局状态由 sync 首次记录，此处记录每一步）
-        if (!replaying && !gameOver) moveHistory.push(snapshotState());
+        // 乐观走子已在本地记录过快照，服务端确认时不再重复记录
+        if (!replaying && !gameOver && !ownMoveAck) moveHistory.push(snapshotState());
+        if (ownMoveAck) clearPendingOnlineMove();
         // 对方吃了我的棋子时，在棋盘顶部红字提示
         if (capturedPiece && myColor && capturedPiece.color === myColor) {
           showCaptureNotice(capturedPiece, gameType);
@@ -3652,6 +3817,7 @@ function connect() {
       }
 
       case 'gameOver':
+        clearPendingOnlineMove();
         gameOver = true;
         draw = !!msg.draw;
         checkColor = null;
@@ -3796,6 +3962,7 @@ function connect() {
 
   ws.onclose = () => {
     if (pingTimer) clearInterval(pingTimer);
+    clearPendingOnlineMove();
     if (shouldReconnect && !gameOver) {
       setStatus('连接断开，正在重连...');
       setTimeout(() => {

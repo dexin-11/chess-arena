@@ -6,9 +6,9 @@
 
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { URLSearchParams } from 'node:url';
+import { URLSearchParams, fileURLToPath } from 'node:url';
 
-const SRC_PATH = new URL('./src/index.js', import.meta.url).pathname;
+const SRC_PATH = fileURLToPath(new URL('./src/index.js', import.meta.url));
 
 // 1. 从源码中提取 GAME_HTML 里的客户端 <script> 真实内容
 function extractClientScript(src) {
