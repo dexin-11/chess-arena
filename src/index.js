@@ -452,8 +452,8 @@ body {
       <button class="btn" id="copyBtn" onclick="copyLink()">复制链接邀请好友</button>
       <button class="btn btn-secondary" id="waitBtn" onclick="sendWaitNotice()">等一会</button>
       <button class="btn btn-secondary" id="drawBtn" onclick="sendDrawOffer()">求和</button>
-      <!-- 当面对战专用：撤回上一步（在线模式默认隐藏） -->
-      <button class="btn btn-secondary" id="undoBtn" onclick="undoLocalMove()" style="display:none">撤回</button>
+      <!-- 撤回上一步：当面对战随时可用；联机对战限自己落子后 3 秒内 -->
+      <button class="btn btn-secondary" id="undoBtn" onclick="handleUndoClick()" style="display:none">撤回</button>
     </div>
   </div>
   <!-- 聊天面板：消息列表 + 输入框，支持折叠/展开 -->
@@ -1516,6 +1516,10 @@ let pendingOnlineMove = null;
 // 乐观走子超过该时长仍未收到服务端确认时，请求一次全量同步做权威校准。
 // 不立即回滚，避免高延迟网络下棋子“闪现后消失”。
 const OPTIMISTIC_SYNC_TIMEOUT = 4000;
+// 联机撤回窗口截止时间（毫秒时间戳）；0 表示当前没有可撤回的走子。
+let onlineUndoDeadline = 0;
+// 撤回窗口到期后刷新按钮状态的定时器。
+let onlineUndoTimer = null;
 // localStorage 键名：按房间号隔离聊天记录
 const CHAT_STORAGE_KEY = 'chatHistory_' + (new URLSearchParams(location.search).get('room') || '');
 
@@ -1901,6 +1905,8 @@ function markPendingOnlineMove(gt, color, move) {
       ws.send(JSON.stringify({ type: 'requestSync' }));
     }
   }, OPTIMISTIC_SYNC_TIMEOUT);
+  // 自己落子后开启 3 秒撤回窗口（服务端会再次校验时间与走子归属）
+  setOnlineUndoWindow();
 }
 
 /**
@@ -1984,14 +1990,63 @@ function undoLocalMove() {
 }
 
 /**
- * 更新撤回按钮的可见性与可用状态（仅在当面对战且非复盘时可用）
+ * 更新撤回按钮的可见性与可用状态。
+ * 当面对战：非复盘且有历史走法即可撤回；
+ * 联机对战：自己落子后 3 秒内、且对方尚未走子时可撤回。
  */
 function updateUndoButton() {
   var btn = document.getElementById('undoBtn');
   if (!btn) return;
-  if (!localMode) { btn.style.display = 'none'; return; }
   btn.style.display = '';
+  if (!localMode) {
+    btn.disabled = replaying || simMode || gameOver ||
+      !onlineUndoDeadline || Date.now() >= onlineUndoDeadline;
+    return;
+  }
   btn.disabled = replaying || simMode || moveHistory.length <= 1;
+}
+
+/**
+ * 开启联机撤回窗口（自己落子后 3 秒）。
+ * 到期后仅刷新按钮状态，真正的时限由服务端再次校验。
+ */
+function setOnlineUndoWindow() {
+  onlineUndoDeadline = Date.now() + 3000;
+  if (onlineUndoTimer) clearTimeout(onlineUndoTimer);
+  onlineUndoTimer = setTimeout(function() {
+    onlineUndoTimer = null;
+    updateUndoButton();
+  }, 3020);
+  updateUndoButton();
+}
+
+/**
+ * 关闭联机撤回窗口（对方走子、终局、重开、全量同步时调用）。
+ */
+function clearOnlineUndoWindow() {
+  onlineUndoDeadline = 0;
+  if (onlineUndoTimer) {
+    clearTimeout(onlineUndoTimer);
+    onlineUndoTimer = null;
+  }
+  updateUndoButton();
+}
+
+/**
+ * 撤回按钮点击入口：当面对战走本地撤回，联机对战向服务端发起撤回请求。
+ */
+function handleUndoClick() {
+  if (localMode) { undoLocalMove(); return; }
+  if (replaying || simMode) { setStatus('请先退出复盘再撤回'); return; }
+  if (!onlineUndoDeadline || Date.now() >= onlineUndoDeadline) {
+    setStatus('撤回时间已过');
+    updateUndoButton();
+    return;
+  }
+  if (!ws || ws.readyState !== 1) return;
+  var btn = document.getElementById('undoBtn');
+  if (btn) btn.disabled = true;
+  ws.send(JSON.stringify({ type: 'undo' }));
 }
 
 /**
@@ -3635,6 +3690,7 @@ function connect() {
 
       case 'colorAssign': {
         clearPendingOnlineMove();
+        clearOnlineUndoWindow();
         myColor = msg.you;
         const prevXiangqiFlipped = xiangqiFlipped;
         if (msg.gameType && msg.gameType !== gameType) {
@@ -3712,6 +3768,12 @@ function connect() {
         gameOver = msg.gameOver;
         draw = !!msg.draw;
         checkColor = null;
+        // 全量同步后若已轮到自己或已经终局，旧的撤回窗口不再有效
+        if (gameOver || (myColor && currentTurn === myColor)) {
+          clearOnlineUndoWindow();
+        } else {
+          updateUndoButton();
+        }
         // 若本次 sync 是对未确认乐观走子的权威校准，用服务端状态替换最后一条乐观快照，
         // 避免被拒绝的走法残留在复盘记录中
         if (hadPendingOnlineMove && !replaying && moveHistory.length > 0) {
@@ -3794,6 +3856,9 @@ function connect() {
         gameOver = msg.gameOver;
         draw = !!msg.draw;
         checkColor = msg.checkColor || null;
+        // 对方走子后自己的撤回窗口立即失效；自己走子确认后仅刷新按钮
+        if (msg.color !== myColor) clearOnlineUndoWindow();
+        else updateUndoButton();
         chessSelected = null;
         chessLegalMoves = [];
         xiangqiSelected = null;
@@ -3816,9 +3881,32 @@ function connect() {
         break;
       }
 
+      case 'undoApplied': {
+        // 服务端已撤回上一步：清理本地乐观状态与最后一条走子快照，随后 sync 会渲染权威棋盘
+        clearPendingOnlineMove();
+        clearOnlineUndoWindow();
+        if (!replaying && moveHistory.length > 1) moveHistory.pop();
+        pendingPromotionMove = null;
+        chessSelected = null;
+        chessLegalMoves = [];
+        xiangqiSelected = null;
+        xiangqiLegalMoves = [];
+        gameOver = false;
+        draw = false;
+        checkColor = null;
+        hideAllModals();
+        clearCaptureNotice();
+        var undoOverlay = document.getElementById('resultOverlay');
+        if (undoOverlay) undoOverlay.classList.add('hidden');
+        renderBoard();
+        updateHeader();
+        break;
+      }
+
       case 'gameOver':
         clearPendingOnlineMove();
         gameOver = true;
+        clearOnlineUndoWindow();
         draw = !!msg.draw;
         checkColor = null;
         renderBoard();
@@ -3963,6 +4051,7 @@ function connect() {
   ws.onclose = () => {
     if (pingTimer) clearInterval(pingTimer);
     clearPendingOnlineMove();
+    clearOnlineUndoWindow();
     if (shouldReconnect && !gameOver) {
       setStatus('连接断开，正在重连...');
       setTimeout(() => {

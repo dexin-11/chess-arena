@@ -2,6 +2,9 @@ import * as Chess from './chess.js';
 import * as Xiangqi from './xiangqi.js';
 import * as Ultimate from './ultimate.js';
 
+/** 联机撤回时间窗口（毫秒）：自己落子后 3 秒内可撤回。 */
+const UNDO_WINDOW_MS = 3000;
+
 /**
  * 游戏房间类 —— 基于 Cloudflare Durable Object 实现。
  * 管理两名玩家的 WebSocket 连接、游戏状态同步、走法验证、重连恢复、求和与复盘等功能。
@@ -136,6 +139,12 @@ export class Room {
      * @type {number|null}
      */
     this.drawOffered = null;
+    /**
+     * 最近一步走子前的状态快照，供联机模式 3 秒内撤回。
+     * 结构：{ color, at, gameType, currentTurn, lastMove, board?, ruleState?, winners?, forcedBoard? }
+     * @type {Object|null}
+     */
+    this.undoSnapshot = null;
   }
 
   /**
@@ -336,6 +345,7 @@ export class Room {
    * - ping/pong：心跳保活
    * - latency：延迟上报
    * - requestSync：客户端请求权威全量同步
+   * - undo：撤回自己上一步走子（落子后 3 秒内）
    * - move：走子（按棋种分发）
    * - rematchRequest/rematchAccept/rematchDecline：复盘投票
    * - waitNotice/waitAck：等待通知
@@ -372,6 +382,11 @@ export class Room {
       // 客户端请求权威全量同步：用于乐观走子超时未确认时校准本地状态
       case 'requestSync':
         this.broadcastSync();
+        break;
+
+      // 撤回上一步走子：仅允许撤回自己 3 秒内的最后一步
+      case 'undo':
+        this.handleUndo(wsId);
         break;
 
       // 走子：根据当前棋种路由到对应的走子处理函数
@@ -499,6 +514,82 @@ export class Room {
   }
 
   /**
+   * 在走子生效前保存当前局面快照，供 3 秒内撤回。
+   * 只保存当前棋种相关字段，避免额外内存占用。
+   * @param {string} color - 即将走子的一方颜色
+   */
+  captureUndoSnapshot(color) {
+    const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+    /** @type {Object} */
+    const snapshot = {
+      color: color,
+      at: Date.now(),
+      gameType: this.gameType,
+      currentTurn: this.currentTurn,
+      lastMove: clone(this.lastMove),
+    };
+    if (this.gameType === 'chess') {
+      snapshot.board = clone(this.chessBoard);
+      snapshot.ruleState = clone(this.chessState);
+    } else if (this.gameType === 'xiangqi') {
+      snapshot.board = clone(this.xiangqiBoard);
+      snapshot.ruleState = clone(this.xiangqiState);
+    } else if (this.gameType === 'ultimate') {
+      snapshot.board = clone(this.ultimateBoard);
+      snapshot.winners = clone(this.ultimateWinners);
+      snapshot.forcedBoard = this.ultimateForcedBoard;
+    } else {
+      snapshot.board = clone(this.board);
+    }
+    this.undoSnapshot = snapshot;
+  }
+
+  /**
+   * 撤回自己上一步走子。
+   * 校验：存在快照、快照属于该玩家、距落子不超过 3 秒、对局尚未结束。
+   * 通过后恢复快照并广播 undoApplied + 全量同步，客户端据此回退棋盘与复盘记录。
+   * @param {number} wsId - 请求撤回的玩家连接 ID
+   */
+  handleUndo(wsId) {
+    const conn = this.connections.get(wsId);
+    const snapshot = this.undoSnapshot;
+    if (!conn || !snapshot) return;
+    if (this.gameOver) return;
+    if (snapshot.color !== conn.color) return;
+    if (snapshot.gameType !== this.gameType) return;
+    if (Date.now() - snapshot.at > UNDO_WINDOW_MS) {
+      this.undoSnapshot = null;
+      return;
+    }
+
+    if (this.gameType === 'chess') {
+      this.chessBoard = snapshot.board;
+      this.chessState = snapshot.ruleState;
+    } else if (this.gameType === 'xiangqi') {
+      this.xiangqiBoard = snapshot.board;
+      this.xiangqiState = snapshot.ruleState;
+    } else if (this.gameType === 'ultimate') {
+      this.ultimateBoard = snapshot.board;
+      this.ultimateWinners = snapshot.winners;
+      this.ultimateForcedBoard = snapshot.forcedBoard;
+    } else {
+      this.board = snapshot.board;
+    }
+    this.currentTurn = snapshot.currentTurn;
+    this.lastMove = snapshot.lastMove || null;
+    this.gameOver = false;
+    this.winner = null;
+    this.draw = false;
+    this.undoSnapshot = null;
+    // 撤回后对局继续，清理求和与重赛的中间状态
+    this.rematchVotes.clear();
+    this.drawOffered = null;
+
+    this.broadcast({ type: 'undoApplied', color: conn.color });
+    this.broadcastSync();
+  }
+
+  /**
    * 处理五子棋走子。
    * 验证：游戏未结束、轮到该玩家、坐标在 15×15 范围内、目标格为空。
    * 落子后检查五子连珠胜负，若未结束则切换回合。
@@ -517,6 +608,7 @@ export class Room {
     // 目标位置已有棋子 → 非法走子
     if (this.board[row][col] !== null) return;
 
+    this.captureUndoSnapshot(conn.color);
     this.board[row][col] = conn.color;
     const move = { row, col };
     // 记录五子棋上一步落子（仅有落点，无起止位置），供客户端高亮对手刚落的子
@@ -583,6 +675,7 @@ export class Room {
     const promotionPiece = matched.special === 'promotion'
       ? (VALID_PROMOTIONS.includes(msg.promotionPiece) ? msg.promotionPiece : 'q')
       : undefined;
+    this.captureUndoSnapshot(conn.color);
     const result = Chess.applyMove(this.chessBoard, matched, this.chessState, promotionPiece);
     this.chessBoard = result.board;
     this.chessState = result.newState;
@@ -668,6 +761,7 @@ export class Room {
     );
     if (!matched) return;
 
+    this.captureUndoSnapshot(conn.color);
     const result = Xiangqi.applyMove(this.xiangqiBoard, matched, this.xiangqiState);
     this.xiangqiBoard = result.board;
     this.xiangqiState = result.newState;
@@ -718,6 +812,7 @@ export class Room {
     const matched = legalMoves.find((m) => m.b === b && m.r === r && m.c === c);
     if (!matched) return;
 
+    this.captureUndoSnapshot(conn.color);
     const result = Ultimate.applyMove(this.ultimateBoard, this.ultimateWinners, matched, conn.color);
     this.ultimateBoard = result.board;
     this.ultimateWinners = result.winners;
@@ -957,6 +1052,7 @@ export class Room {
     this.lastMove = null;
     this.rematchVotes.clear();
     this.drawOffered = null;
+    this.undoSnapshot = null;
 
     // 重新分配颜色（随机），开始新对局
     this.assignColors();
