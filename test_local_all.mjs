@@ -144,6 +144,7 @@ const BOOTSTRAP = `
   get moveHistory(){return moveHistory},
   get lastMove(){return lastMove},
   get checkColor(){return checkColor},
+  get xiangqiFlipped(){return xiangqiFlipped},
   get simMode(){return simMode},
   get simMoves(){return simMoves},
   get replaying(){return replaying},
@@ -282,10 +283,12 @@ function testXiangqi() {
   assert(!S.gameOver, '走子后不应结束');
   assert(S.currentTurn === 'black', '应轮到黑方');
   assert(S.myColor === 'black', 'myColor 应为 black');
+  assert(S.xiangqiFlipped === true, '轮到黑方时棋盘应翻转为黑方视角');
   // 黑兵 (3,0) → (4,0)（过河）
   S.applyLocalXiangqiMove({ from: { r: 3, c: 0 }, to: { r: 4, c: 0 } });
   assert(S.xiangqiBoardData[4][0] && S.xiangqiBoardData[4][0].color === 'black', '黑卒应移动到 (4,0)');
   assert(S.currentTurn === 'red', '应轮到红方');
+  assert(S.xiangqiFlipped === false, '轮到红方时棋盘应恢复红方视角');
   assert(S.moveHistory.length >= 3, '快照数应增长');
 
   // 构造闷宫炮绝杀位置

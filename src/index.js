@@ -1878,6 +1878,20 @@ function applyLocalChessMove(move, promotionPiece) {
 }
 
 /**
+ * 当面对战中国象棋：按下一回合方自动切换棋盘视角，
+ * 让轮到走棋的一方始终在下方看到己方棋子，方便换人操作。
+ */
+function syncLocalXiangqiFlip() {
+  if (!localMode || gameType !== 'xiangqi') return;
+  const shouldFlip = currentTurn === 'black';
+  if (xiangqiFlipped !== shouldFlip) {
+    xiangqiFlipped = shouldFlip;
+    // 翻转会改变格子 DOM 排列与 SVG 网格方向，需重建棋盘 DOM
+    xiangqiCellRefs = null;
+  }
+}
+
+/**
  * 本地中国象棋走子：验证合法性、应用走法、判定胜负/将军
  * @param {Object} move - 走法对象
  */
@@ -1902,6 +1916,7 @@ function applyLocalXiangqiMove(move) {
   const opponentColor = mover === 'red' ? 'black' : 'red';
   currentTurn = opponentColor;
   myColor = currentTurn;
+  syncLocalXiangqiFlip();
   if (Xiangqi.isCheckmate(xiangqiBoardData, opponentColor, xiangqiState)) {
     renderXiangqi();
     moveHistory.push(snapshotState());
@@ -2079,6 +2094,7 @@ function undoLocalMove() {
   xiangqiSelected = null;
   xiangqiLegalMoves = [];
   myColor = currentTurn;
+  syncLocalXiangqiFlip();
   hideAllModals();
   clearCaptureNotice();
   renderBoard();
