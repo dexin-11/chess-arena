@@ -418,7 +418,7 @@ function testUltimate() {
     forcedBoard: x.ultimateForcedBoard === undefined ? null : x.ultimateForcedBoard,
   }));
   const html = sb.buildExportHTML(exportSnaps, '终极井字棋', JSON.stringify(exportSnaps));
-  assert(html.includes('u-grid') && html.includes('renderUltimate'), '导出 HTML 应包含终极井字棋渲染');
+  assert(html.includes('ultimate-grid') && html.includes('renderUltimate'), '导出 HTML 应包含终极井字棋渲染');
   const scriptStart = html.indexOf('<script>') + '<script>'.length;
   const scriptEnd = html.lastIndexOf('</script>');
   const exportScript = html.slice(scriptStart, scriptEnd);
@@ -443,8 +443,8 @@ function testUltimate() {
   const m0 = exportLegal[0];
   exportSandbox.onUltCellClick(m0.b, m0.r, m0.c);
   assert(exportSandbox.simMoves.length === 1, '导出复盘模拟落子未记录');
-  assert(exportSandbox.simUlt.board[m0.b][m0.r * 3 + m0.c] === exportFirst.currentTurn, '导出复盘模拟落子位置错误');
-  assert(exportSandbox.simUlt.forcedBoard === m0.r * 3 + m0.c, '导出复盘模拟 forcedBoard 错误');
+  assert(exportSandbox.simBoard[m0.b][m0.r * 3 + m0.c] === exportFirst.currentTurn, '导出复盘模拟落子位置错误');
+  assert(exportSandbox.simUltForced === m0.r * 3 + m0.c, '导出复盘模拟 forcedBoard 错误');
   exportSandbox.exitSim();
   assert(!exportSandbox.simMode, '导出复盘应能退出模拟重下');
 }
