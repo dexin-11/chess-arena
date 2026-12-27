@@ -265,6 +265,13 @@ export class Room {
             winner: this.winner,
             draw: this.draw,
           });
+          // 重连前对方可能已发起再来一局（本方断线期间未收到），补发请求供其同意/拒绝
+          for (const [id, gt] of this.rematchVotes) {
+            if (id !== wsId) {
+              this.sendMessage(conn.ws, { type: 'rematchRequest', gameType: gt });
+              break;
+            }
+          }
         }
 
         // 通知对方重连

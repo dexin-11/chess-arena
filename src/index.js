@@ -4151,10 +4151,12 @@ function connect() {
     if (pingTimer) clearInterval(pingTimer);
     clearPendingOnlineMove();
     clearOnlineUndoWindow();
-    if (shouldReconnect && !gameOver) {
+    // 终局后也必须允许重连：弱网/高延迟下对手可能断线，
+    // 只有重连后才能重新收到 gameOver 与对方的再来一局请求
+    if (shouldReconnect) {
       setStatus('连接断开，正在重连...');
       setTimeout(() => {
-        if (shouldReconnect && !gameOver) connect();
+        if (shouldReconnect && (!ws || ws.readyState === 3)) connect();
       }, 2000);
     }
   };
@@ -4167,14 +4169,18 @@ function connect() {
  */
 function requestRematch() {
   if (localMode) { localRematch(); return; }
-  if (ws && ws.readyState === 1) {
-    const gt = document.getElementById('rematchGameSelect').value;
-    rematchRole = 'requester';
-    ws.send(JSON.stringify({ type: 'rematchRequest', gameType: gt }));
-    document.getElementById('resultOverlay').classList.add('hidden');
-    document.getElementById('rematchHint').textContent = '';
-    document.getElementById('rematchWaiting').classList.remove('hidden');
+  if (!ws || ws.readyState !== 1) {
+    // 连接断开/延迟过高时给出明确提示并尝试重连，避免点击后毫无反应
+    setStatus('连接已断开，正在重连，请稍后再试');
+    if (shouldReconnect && (!ws || ws.readyState === 3)) connect();
+    return;
   }
+  const gt = document.getElementById('rematchGameSelect').value;
+  rematchRole = 'requester';
+  ws.send(JSON.stringify({ type: 'rematchRequest', gameType: gt }));
+  document.getElementById('resultOverlay').classList.add('hidden');
+  document.getElementById('rematchHint').textContent = '';
+  document.getElementById('rematchWaiting').classList.remove('hidden');
 }
 
 /**
